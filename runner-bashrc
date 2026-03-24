@@ -1,0 +1,9 @@
+if [ -f "$HOME/.bashrc" ]; then
+  . "$HOME/.bashrc"
+fi
+
+__tmux_runner_toggle() {
+  ~/.config/tmux/scripts/dev-pane toggle-runner "$(tmux display-message -p '#{pane_id}')" "$(tmux display-message -p '#{pane_current_path}')"
+}
+
+bind '"\e\e":"__tmux_runner_toggle\C-m"'

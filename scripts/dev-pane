@@ -1,0 +1,244 @@
+#!/usr/bin/env sh
+
+set -eu
+
+usage() {
+  printf '%s\n' "usage: dev-pane <command> <target-pane> <cwd> [shell-command]" >&2
+  exit 1
+}
+
+quote_sh() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\''/g")"
+}
+
+pane_exists() {
+  [ -n "${1:-}" ] && tmux display-message -p -t "$1" '#{pane_id}' >/dev/null 2>&1
+}
+
+current_pane() {
+  tmux display-message -p '#{pane_id}'
+}
+
+resolve_target() {
+  if pane_exists "$1"; then
+    printf '%s\n' "$1"
+    return
+  fi
+  current_pane
+}
+
+pane_window() {
+  tmux display-message -p -t "$1" '#{window_id}'
+}
+
+session_id() {
+  tmux display-message -p -t "$1" '#{session_id}'
+}
+
+window_name() {
+  tmux display-message -p -t "$1" '#{window_name}'
+}
+
+focus_pane() {
+  pane="$1"
+  window="$(pane_window "$pane")"
+  session="$(session_id "$pane")"
+  tmux switch-client -t "$session"
+  tmux select-window -t "$window"
+  tmux select-pane -t "$pane"
+}
+
+send_file_to_pane() {
+  pane="$1"
+  file="$2"
+  submit="${3:-0}"
+  tmux load-buffer "$file"
+  tmux paste-buffer -t "$pane"
+  if [ "$submit" = "1" ]; then
+    tmux send-keys -t "$pane" Enter
+  fi
+  tmux delete-buffer >/dev/null 2>&1 || true
+}
+
+remember_main_pane() {
+  target="$1"
+  runner="$(window_option "$target" '@dev_runner_pane')"
+  opencode="$(window_option "$target" '@dev_opencode_pane')"
+
+  if [ "$target" != "$runner" ] && [ "$target" != "$opencode" ]; then
+    set_window_option "$target" '@dev_main_pane' "$target"
+  fi
+}
+
+main_pane() {
+  target="$1"
+  pane="$(window_option "$target" '@dev_main_pane')"
+  if pane_exists "$pane" && [ "$(pane_window "$pane")" = "$(pane_window "$target")" ]; then
+    printf '%s\n' "$pane"
+    return
+  fi
+  printf '%s\n' "$target"
+}
+
+window_option() {
+  tmux show-options -wqv -t "$1" "$2"
+}
+
+set_window_option() {
+  tmux set-option -wq -t "$1" "$2" "$3"
+}
+
+unset_window_option() {
+  tmux set-option -wu -t "$1" "$2"
+}
+
+create_opencode_pane() {
+  target="$1"
+  cwd="$2"
+  pane="$(tmux split-window -h -l '40%' -P -F '#{pane_id}' -t "$target" -c "$cwd" 'opencode')"
+  set_window_option "$target" '@dev_opencode_pane' "$pane"
+  printf '%s\n' "$pane"
+}
+
+ensure_opencode_pane() {
+  target="$1"
+  cwd="$2"
+  pane="$(window_option "$target" '@dev_opencode_pane')"
+  if pane_exists "$pane"; then
+    printf '%s\n' "$pane"
+    return
+  fi
+  unset_window_option "$target" '@dev_opencode_pane'
+  create_opencode_pane "$target" "$cwd"
+}
+
+create_runner_pane() {
+  target="$1"
+  cwd="$2"
+  pane="$(tmux split-window -v -l '30%' -P -F '#{pane_id}' -t "$target" -c "$cwd" 'bash --rcfile ~/.config/tmux/runner-bashrc -i')"
+  set_window_option "$target" '@dev_runner_pane' "$pane"
+  printf '%s\n' "$pane"
+}
+
+ensure_runner_pane() {
+  target="$1"
+  cwd="$2"
+  pane="$(window_option "$target" '@dev_runner_pane')"
+  if pane_exists "$pane"; then
+    printf '%s\n' "$pane"
+    return
+  fi
+  unset_window_option "$target" '@dev_runner_pane'
+  create_runner_pane "$target" "$cwd"
+}
+
+hidden_window_name() {
+  kind="$1"
+  target="$2"
+  base="$(window_name "$target")"
+  printf '__dev_%s_%s' "$kind" "$base"
+}
+
+hide_pane() {
+  pane="$1"
+  kind="$2"
+  target="$3"
+  name="$(hidden_window_name "$kind" "$target")"
+  tmux break-pane -d -s "$pane" -n "$name"
+}
+
+show_pane() {
+  pane="$1"
+  direction="$2"
+  size="$3"
+  target="$4"
+  tmux join-pane -d -s "$pane" -t "$target" "$direction" -l "$size"
+}
+
+[ "$#" -ge 3 ] || usage
+
+command="$1"
+target="$2"
+cwd="$3"
+shift 3
+
+target="$(resolve_target "$target")"
+
+remember_main_pane "$target"
+
+case "$command" in
+  toggle-opencode)
+    anchor="$(main_pane "$target")"
+    pane="$(window_option "$target" '@dev_opencode_pane')"
+    if pane_exists "$pane"; then
+      if [ "$(pane_window "$pane")" = "$(pane_window "$target")" ]; then
+        hide_pane "$pane" opencode "$anchor"
+        focus_pane "$anchor"
+      else
+        show_pane "$pane" -h '40%' "$anchor"
+        focus_pane "$pane"
+      fi
+    else
+      pane="$(create_opencode_pane "$anchor" "$cwd")"
+      focus_pane "$pane"
+    fi
+    ;;
+  focus-opencode)
+    anchor="$(main_pane "$target")"
+    pane="$(ensure_opencode_pane "$target" "$cwd")"
+    if [ "$(pane_window "$pane")" != "$(pane_window "$target")" ]; then
+      show_pane "$pane" -h '40%' "$anchor"
+    fi
+    focus_pane "$pane"
+    ;;
+  toggle-runner)
+    anchor="$(main_pane "$target")"
+    pane="$(window_option "$target" '@dev_runner_pane')"
+    if pane_exists "$pane"; then
+      if [ "$(pane_window "$pane")" = "$(pane_window "$target")" ]; then
+        hide_pane "$pane" runner "$anchor"
+        focus_pane "$anchor"
+      else
+        show_pane "$pane" -v '30%' "$anchor"
+        focus_pane "$pane"
+      fi
+    else
+      pane="$(create_runner_pane "$anchor" "$cwd")"
+      focus_pane "$pane"
+    fi
+    ;;
+  focus-runner)
+    anchor="$(main_pane "$target")"
+    pane="$(ensure_runner_pane "$target" "$cwd")"
+    if [ "$(pane_window "$pane")" != "$(pane_window "$target")" ]; then
+      show_pane "$pane" -v '30%' "$anchor"
+    fi
+    focus_pane "$pane"
+    ;;
+  run-runner)
+    [ "$#" -ge 1 ] || usage
+    pane="$(ensure_runner_pane "$target" "$cwd")"
+    runner_command="$1"
+    full_command="cd $(quote_sh "$cwd") && $runner_command"
+    tmux send-keys -t "$pane" C-c
+    tmux send-keys -t "$pane" -l "$full_command"
+    tmux send-keys -t "$pane" Enter
+    tmux select-pane -t "$target"
+    ;;
+  choose)
+    tmux choose-tree -Zw
+    ;;
+  send-opencode)
+    [ "$#" -ge 1 ] || usage
+    anchor="$(main_pane "$target")"
+    pane="$(ensure_opencode_pane "$anchor" "$cwd")"
+    if [ "$(pane_window "$pane")" != "$(pane_window "$target")" ]; then
+      show_pane "$pane" -h '40%' "$anchor"
+    fi
+    focus_pane "$pane"
+    send_file_to_pane "$pane" "$1" "${2:-0}"
+    ;;
+  *)
+    usage
+    ;;
+esac
